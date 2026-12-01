@@ -13,40 +13,26 @@ env/
 # Environment secrets
 .env
 
-# Large output files
+# Large output files and recordings
 output.avi
 output.mp4
-# Large models and media
-*.pt
-*.png
-*.wav
-*.csv
-implementation_plan.md
-
 *.avi
 *.mp4
 surveillance_report_*.csv
-
-# Generated outputs (cloud writes to temp anyway)
 outputs/
 
-# Local screenshots (generated at runtime)
-screenshots/
+# Large model weights (downloaded at Docker build time or first local run)
+*.pt
+yolov8n.pt
+yolov8s.pt
 
 # OS files
 .DS_Store
 Thumbs.db
 
-# IDE
+# IDE & scratch files
 .vscode/
 .ipynb_checkpoints/
-
-# Large model files — excluded from git, downloaded at runtime on HF Spaces
-*.pt
-yolov8n.pt
-yolov8s.pt
-
-# Scratch files
 implementation_plan.md
 alerts.png
-alarm.wav
+*.log

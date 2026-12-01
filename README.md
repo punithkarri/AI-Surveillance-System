@@ -3,9 +3,8 @@ title: HawkEye – Intelligent Security Surveillance System
 emoji: 🦅
 colorFrom: indigo
 colorTo: red
-sdk: streamlit
-sdk_version: 1.32.0
-app_file: app.py
+sdk: docker
+app_port: 7860
 pinned: false
 ---
 
@@ -85,10 +84,10 @@ Both modes share the same detection pipeline, analytics engine, alert management
 ## ✨ Key Features
 
 ### 🎯 Core AI Capabilities
-- **Real-Time YOLOv8 Detection** — Identifies persons, vehicles, and suspicious objects per video frame with sub-100ms inference latency
-- **Intelligent Threat Scoring** — Calculates a dynamic threat percentage (0–100%) per frame based on detection confidence and object class
-- **Configurable Alert Thresholds** — Trigger alerts only when the threat score exceeds a user-defined threshold (default: 60%)
-- **Motion & Event Analysis** — Tracks unique suspicious events, counts detections, and classifies risk levels (LOW / MEDIUM / HIGH)
+- **Real-Time YOLOv8 Detection** — Identifies COCO object classes (such as persons, vehicles, bags, and electronics) per video frame
+- **Experimental Threat-Scoring Heuristic** — Calculates an experimental demonstration threat score (0–100%) per frame from COCO class weights and bounding-box proximity (intended as a demonstration heuristic, not a validated security assessment)
+- **Configurable Alert Thresholds** — Trigger alerts only when the experimental score exceeds a user-defined threshold (default: 70%)
+- **Event Analysis** — Aggregates detected classes, tracks alert counts, and classifies heuristic risk levels (LOW / HIGH)
 
 ### 📊 Monitoring Dashboard
 - **Live Threat Gauge** — Real-time animated threat level indicator with colour-coded status (🟢 SAFE / 🔴 HIGH THREAT)
@@ -262,7 +261,13 @@ The app will auto-download `yolov8n.pt` on first run. To use the larger, more ac
 streamlit run app.py
 ```
 
-The app will open at `http://localhost:8501`.
+The app will open at `http://localhost:7860` (configured via `.streamlit/config.toml`).
+
+**Run with Docker (mirrors Hugging Face Spaces):**
+```bash
+docker build -t hawkeye-surveillance .
+docker run --rm -p 7860:7860 -e DEPLOYMENT_MODE=true hawkeye-surveillance
+```
 
 **To enable local webcam mode (full features):**
 ```bash
@@ -280,16 +285,16 @@ DEPLOYMENT_MODE=false
 
 ## ☁️ Deployment
 
-### 🤗 Hugging Face Spaces (Recommended)
+### 🤗 Hugging Face Spaces (Docker SDK)
 
-HawkEye is fully optimized for free-tier Hugging Face Spaces deployment.
+HawkEye is configured for free-tier Hugging Face Spaces deployment (`cpu-basic`) using the **Docker SDK** (`sdk: docker`, `app_port: 7860`).
 
 **Automatic via GitHub Actions:**
 1. Fork this repository
-2. Create a new Hugging Face Space (SDK: Streamlit)
-3. Connect your GitHub repo to the Space
-4. Add `DEPLOYMENT_MODE=true` in Space secrets
-5. Push to `main` — GitHub Actions auto-deploys
+2. Create or connect a Hugging Face Space (`sdk: docker`)
+3. Add `HF_TOKEN` to GitHub repository Secrets
+4. Add `DEPLOYMENT_MODE=true` in Space variables/secrets (auto-detected via `SPACE_ID` as well)
+5. Push to `main` — `.github/workflows/huggingface.yml` syncs the Docker deployment automatically
 
 **Manual deployment:**
 ```bash
@@ -366,10 +371,11 @@ AI-Surveillance-System/
 │   └── snapshots/                  # 📸 Auto-captured alert frames
 ├── screenshots/                    # 🖼️ App UI screenshots for README
 │
+├── Dockerfile                      # 🐳 Container definition for Hugging Face Docker SDK
+├── .dockerignore                   # 🐳 Docker build context exclusions
 ├── .env.example                    # 🔐 Environment variables template
-├── requirements.txt                # 📦 Python dependencies
-├── packages.txt                    # 📦 System-level apt packages (HF Spaces)
-├── .streamlit/config.toml          # 🎨 Streamlit theme configuration
+├── requirements.txt                # 📦 Pinned Python dependencies
+├── .streamlit/config.toml          # 🎨 Streamlit server & port (7860) configuration
 └── .github/workflows/              # 🔄 CI/CD deployment pipeline
 ```
 
@@ -382,7 +388,7 @@ All settings are managed via `.env` file (copy from `.env.example`):
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DEPLOYMENT_MODE` | `false` | `true` = cloud (WebRTC), `false` = local (cv2) |
-| `THREAT_THRESHOLD` | `60` | Threat score % to trigger an alert (0–100) |
+| `THREAT_THRESHOLD` | `70` | Experimental heuristic score % to trigger an alert (0–100) |
 | `FRAME_WIDTH` | `640` | Camera frame width in pixels |
 | `FRAME_HEIGHT` | `480` | Camera frame height in pixels |
 | `ENABLE_RECORDING` | `true` | Enable/disable local video recording |
