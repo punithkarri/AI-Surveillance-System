@@ -1,47 +1,48 @@
 """
-AI Surveillance System — Streamlit App
-=======================================
-Entry point for both local and Hugging Face Spaces deployment.
+HawkEye — AI Surveillance System (Streamlit App)
+================================================
+Entry point for both local and Hugging Face Spaces (Docker SDK) deployment.
 
 Routing logic:
   DEPLOYMENT_MODE=True  (HF Spaces / SPACE_ID env var set)
-      → Live camera via streamlit-webrtc (browser WebRTC, non-blocking)
+      -> Live camera via streamlit-webrtc (browser WebRTC)
   DEPLOYMENT_MODE=False (localhost)
-      → Live camera via cv2.VideoCapture(0)
+      -> Live camera via cv2.VideoCapture(0)
 
 Upload Video mode works identically in both environments.
 """
 
+import logging
+import os
 import tempfile
 import time
 from collections import deque
 from pathlib import Path
+from typing import Optional
 
 import cv2
 import streamlit as st
 
 from config.settings import (
+    DEFAULT_MODEL_PATH,
     DEPLOYMENT_MODE,
-    ENABLE_CAMERA,
     ENABLE_RECORDING,
     FRAME_HEIGHT,
     FRAME_WIDTH,
+    LOGO_FILE,
     MAX_SCREENSHOTS,
     REPORT_OUTPUT_DIR,
     SNAPSHOT_OUTPUT_DIR,
     THREAT_THRESHOLD,
+    VIDEO_FRAME_STRIDE,
     VIDEO_OUTPUT_DIR,
 )
+from services.alerts import capture_snapshot, should_alert, start_alarm, stop_alarm
 from services.analytics import build_risk_pie, build_threat_timeline
-from services.alerts import capture_snapshot, play_alarm, should_alert, start_alarm, stop_alarm
 from services.detection import load_model, process_frame
 from services.recording import VideoRecorder
-from services.reporting import (
-    export_csv_report,
-    export_txt_report,
-    summarize_events,
-)
-from utils.helpers import ensure_folder, get_timestamp_string
+from services.reporting import export_csv_report, export_txt_report, summarize_events
+from utils.helpers import get_timestamp_string
 from utils.ui import (
     inject_custom_css,
     render_event_cards,
@@ -49,20 +50,30 @@ from utils.ui import (
     render_screenshot_grid,
 )
 
-# ── WebRTC (cloud-safe import) ────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+# ── WebRTC (cloud-safe import with real diagnostics) ──────────────────────────
 WEBRTC_AVAILABLE = False
+WEBRTC_IMPORT_ERROR: Optional[str] = None
 if DEPLOYMENT_MODE:
     try:
-        from streamlit_webrtc import webrtc_streamer, RTCConfiguration, WebRtcMode
-        from services.webrtc_processor import SurveillanceProcessor, SharedState
+        from streamlit_webrtc import RTCConfiguration, WebRtcMode, webrtc_streamer
+        from services.webrtc_processor import SharedState, SurveillanceProcessor
+
         WEBRTC_AVAILABLE = True
-    except Exception:
-        pass  # Graceful fallback if not installed
+    except Exception as exc:
+        WEBRTC_IMPORT_ERROR = str(exc)
+        logger.exception("Failed to import streamlit-webrtc stack: %s", exc)
 
 # ── Page config ───────────────────────────────────────────────────────────────
+page_icon = str(LOGO_FILE) if LOGO_FILE.exists() and LOGO_FILE.stat().st_size > 0 else "🦅"
 st.set_page_config(
-    page_title="AI Surveillance System",
-    page_icon="🎥",
+    page_title="HawkEye – AI Surveillance System",
+    page_icon=page_icon,
     layout="wide",
 )
 inject_custom_css()
@@ -71,22 +82,45 @@ inject_custom_css()
 RTC_CONFIG = None
 if WEBRTC_AVAILABLE:
     RTC_CONFIG = RTCConfiguration(
-        {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+        {
+            "iceServers": [
+                {
+                    "urls": [
+                        "stun:stun.l.google.com:19302",
+                        "stun:stun1.l.google.com:19302",
+                        "stun:stun2.l.google.com:19302",
+                        "stun:stun3.l.google.com:19302",
+                    ]
+                }
+            ]
+        }
     )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Model loading
+# Model loading (cached once, explicit status)
 # ─────────────────────────────────────────────────────────────────────────────
 
-@st.cache_resource(show_spinner=False)
-def get_model():
+
+@st.cache_resource(show_spinner="Loading YOLOv8n detection model...")
+def _load_cached_model():
     return load_model()
+
+
+def get_model_status():
+    """Return (model_or_none, error_message_or_none) without masking failures."""
+    try:
+        model = _load_cached_model()
+        return model, None
+    except Exception as exc:
+        logger.exception("Model loading failed: %s", exc)
+        return None, str(exc)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Session state helpers
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def init_session_state():
     defaults = {
@@ -103,7 +137,8 @@ def init_session_state():
         "upload_results": False,
         "alarm_active": False,
         "last_screenshot_time": 0.0,
-        "webrtc_shared_state": None,  # SharedState instance (cloud mode)
+        "webrtc_shared_state": None,
+        "processed_video_frames": 0,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -124,29 +159,58 @@ def reset_session_state():
     st.session_state.video_path = None
     st.session_state.alarm_active = False
     st.session_state.last_screenshot_time = 0.0
+    st.session_state.processed_video_frames = 0
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Shared UI helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
-def render_main_header():
-    st.markdown("<h1>🎥 AI Surveillance System</h1>", unsafe_allow_html=True)
-    st.markdown(
-        "<p>Real-time YOLO detection · Threat analysis · Analytics · Reports</p>",
-        unsafe_allow_html=True,
+
+def render_main_header(model, model_error: Optional[str]):
+    title_col1, title_col2 = st.columns([1, 10])
+    with title_col1:
+        if LOGO_FILE.exists() and LOGO_FILE.stat().st_size > 0:
+            st.image(str(LOGO_FILE), width=64)
+    with title_col2:
+        st.markdown("<h1>🦅 HawkEye – AI Surveillance System</h1>", unsafe_allow_html=True)
+        st.markdown(
+            "<p>Real-time YOLOv8 object detection · Experimental threat-scoring heuristic · Analytics · Reports</p>",
+            unsafe_allow_html=True,
+        )
+
+    st.info(
+        "**Experimental Heuristic Notice:** Threat percentages and risk labels shown in HawkEye are "
+        "computed from an experimental demonstration heuristic (COCO object classes and bounding-box proximity) "
+        "and are **not** a validated security assessment."
     )
-    
-    # Startup status system
-    with st.expander("ℹ️ System Status", expanded=True):
+
+    # Real runtime diagnostics (never hardcoded)
+    with st.expander("ℹ️ System Diagnostics", expanded=True):
         col1, col2, col3 = st.columns(3)
         with col1:
-            st.success("✅ System Ready")
+            mode_text = "Cloud (HF / WebRTC)" if DEPLOYMENT_MODE else "Local (OpenCV)"
+            st.info(f"🌐 Runtime Mode: {mode_text}")
         with col2:
-            st.success("✅ Deployment Healthy")
+            if model is not None:
+                weights_ok = DEFAULT_MODEL_PATH.exists() and DEFAULT_MODEL_PATH.stat().st_size > 0
+                weights_note = (
+                    f"{DEFAULT_MODEL_PATH.name} ({DEFAULT_MODEL_PATH.stat().st_size // (1024 * 1024)} MB)"
+                    if weights_ok
+                    else "Loaded via Ultralytics"
+                )
+                st.success(f"✅ YOLOv8 Model Ready ({weights_note})")
+            else:
+                st.error(f"❌ Model Load Failed: {model_error}")
         with col3:
-            st.success("✅ Model loads on demand")
-            
+            if DEPLOYMENT_MODE:
+                if WEBRTC_AVAILABLE:
+                    st.success(f"✅ WebRTC & OpenCV {cv2.__version__} Ready")
+                else:
+                    st.error(f"❌ WebRTC Unavailable: {WEBRTC_IMPORT_ERROR}")
+            else:
+                st.success(f"✅ OpenCV {cv2.__version__} Ready")
+
     st.markdown("---")
 
 
@@ -205,14 +269,15 @@ def render_analysis_panel():
 # WebRTC helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def _render_threat_gauge(threat_score: int):
-    """Render a colour-coded live threat bar."""
+    """Render a colour-coded live experimental threat bar."""
     color = "#ef4444" if threat_score >= THREAT_THRESHOLD else "#22c55e"
-    label = "🔴 HIGH THREAT" if threat_score >= THREAT_THRESHOLD else "🟢 SAFE"
+    label = "🔴 HIGH HEURISTIC SCORE" if threat_score >= THREAT_THRESHOLD else "🟢 BELOW THRESHOLD"
     st.markdown(
         f"""
         <div style="margin:8px 0 4px 0;display:flex;justify-content:space-between;">
-            <span style="font-size:13px;color:#888;">Live Threat Level</span>
+            <span style="font-size:13px;color:#888;">Live Heuristic Threat Level (Experimental)</span>
             <span style="font-size:13px;font-weight:600;color:{color};">{label}</span>
         </div>
         <div style="background:#1e293b;border-radius:8px;height:24px;width:100%;overflow:hidden;">
@@ -228,7 +293,7 @@ def _render_threat_gauge(threat_score: int):
 
 
 def _inject_alarm_beep():
-    """Inject a browser-compatible AudioContext beep (will only play after user gesture)."""
+    """Inject a browser-compatible AudioContext beep (requires prior user gesture)."""
     st.markdown(
         """
         <script>
@@ -261,23 +326,75 @@ def _inject_alarm_beep():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# CLOUD CAMERA — streamlit-webrtc (non-blocking, rerun-based)
+# CLOUD CAMERA — streamlit-webrtc (non-blocking, fragment-refreshed)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def render_webrtc_camera(model):
-    """
-    Cloud live camera using streamlit-webrtc.
 
-    Key design: NO blocking loops on the main thread.
-    The WebRTC processor runs in its own background thread.
-    Each Streamlit rerun reads a snapshot from SharedState and updates the UI.
-    st.rerun() is called at the end to keep metrics refreshing while streaming.
-    """
+def _render_webrtc_live_metrics(shared: "SharedState"):
+    """Render live WebRTC metrics snapshot inside an auto-refreshing fragment."""
+    snap = shared.snapshot()
+
+    st.session_state.threat_history = snap["threat_history"]
+    st.session_state.suspicious_events = snap["suspicious_events"]
+    st.session_state.alert_count = snap["alert_count"]
+    st.session_state.screenshots = snap["screenshots"]
+
+    if snap["last_error"]:
+        st.error(f"❌ WebRTC frame processing error: {snap['last_error']}")
+
+    st.caption(
+        f"Auto-refreshing every 2s · Processed frames: {snap['processed_frames']}"
+    )
+
+    live_col1, live_col2 = st.columns([3, 2])
+    with live_col1:
+        _render_threat_gauge(snap["last_threat_score"])
+        if snap["new_alert"]:
+            st.error(
+                f"🚨 **HEURISTIC THRESHOLD EXCEEDED!** Total alerts this session: {snap['alert_count']}"
+            )
+            if st.session_state.alarm_enabled:
+                _inject_alarm_beep()
+            shared.clear_new_alert()
+        elif snap["alert_count"] > 0:
+            st.warning(f"⚠️ {snap['alert_count']} alert(s) logged this session")
+        elif snap["processed_frames"] > 0:
+            st.success("✅ Monitoring active — below alert threshold")
+        else:
+            st.info("⏳ Waiting for WebRTC video frames from browser...")
+
+    with live_col2:
+        summary_live = summarize_events(snap["suspicious_events"])
+        render_metric_cards(
+            snap["alert_count"],
+            len(summary_live),
+            len(snap["screenshots"]),
+        )
+
+    if snap["threat_history"]:
+        st.plotly_chart(
+            build_threat_timeline(snap["threat_history"]),
+            use_container_width=True,
+        )
+
+    render_screenshot_grid(snap["screenshots"])
+
+
+@st.fragment(run_every=2)
+def _webrtc_metrics_fragment(shared: "SharedState"):
+    _render_webrtc_live_metrics(shared)
+
+
+def render_webrtc_camera(model):
+    """Cloud live camera using streamlit-webrtc."""
     if not WEBRTC_AVAILABLE:
         st.error(
-            "⚠️ streamlit-webrtc is not available in this environment. "
-            "Please ensure `streamlit-webrtc` and `av` are in requirements.txt."
+            "⚠️ streamlit-webrtc is not available in this environment: "
+            f"{WEBRTC_IMPORT_ERROR or 'missing dependency'}"
         )
+        return
+    if model is None:
+        st.error("❌ Cannot start Live Camera because the YOLOv8 model failed to load.")
         return
 
     st.markdown(
@@ -285,16 +402,15 @@ def render_webrtc_camera(model):
         unsafe_allow_html=True,
     )
     st.info(
-        "🌐 **Cloud Camera Mode** — Click **START** below, then allow webcam access "
-        "when your browser asks. YOLO detection runs live on every frame."
+        "🌐 **Cloud Camera Mode** — Click **START** below and allow browser webcam access. "
+        "If corporate firewalls or symmetric NAT block WebRTC peer connections (no TURN server configured), "
+        "switch to **Upload Video** in the sidebar."
     )
 
-    # ── Initialise SharedState (persists across reruns in session) ─────────
     if st.session_state.webrtc_shared_state is None:
         st.session_state.webrtc_shared_state = SharedState()
     shared: SharedState = st.session_state.webrtc_shared_state
 
-    # ── Reset button ───────────────────────────────────────────────────────
     col_r, col_a = st.columns(2)
     with col_r:
         if st.button("🔄 Reset Session", use_container_width=True, key="webrtc_reset"):
@@ -310,12 +426,11 @@ def render_webrtc_camera(model):
             key="webrtc_alarm_chk",
         )
 
-    # ── WebRTC streamer widget ─────────────────────────────────────────────
     ctx = webrtc_streamer(
         key="surveillance-webrtc",
         mode=WebRtcMode.SENDRECV,
         rtc_configuration=RTC_CONFIG,
-        video_processor_factory=lambda: SurveillanceProcessor(get_model(), shared),
+        video_processor_factory=lambda: SurveillanceProcessor(model, shared),
         media_stream_constraints={
             "video": {"width": {"ideal": FRAME_WIDTH}, "height": {"ideal": FRAME_HEIGHT}},
             "audio": False,
@@ -323,84 +438,36 @@ def render_webrtc_camera(model):
         async_processing=True,
     )
 
-    streaming = ctx.state.playing
-
-    # ── Take a thread-safe snapshot of current metrics ─────────────────────
+    streaming = bool(ctx and ctx.state.playing)
     snap = shared.snapshot()
 
-    # ── Sync shared → session state (for analytics panel) ─────────────────
     st.session_state.threat_history = snap["threat_history"]
     st.session_state.suspicious_events = snap["suspicious_events"]
     st.session_state.alert_count = snap["alert_count"]
     st.session_state.screenshots = snap["screenshots"]
 
-    # ── Live metrics panel ─────────────────────────────────────────────────
     st.markdown("---")
 
     if streaming:
         st.session_state.camera_active = True
-        st.markdown(
-            "<div style='font-size:12px;color:#666;margin-bottom:10px;'>"
-            "Auto-refreshing live analytics every 2 seconds while the browser camera is active." 
-            "</div>",
-            unsafe_allow_html=True,
-        )
-        st.autorefresh(interval=2000, key="webrtc_refresh_timer")
-
-        live_col1, live_col2 = st.columns([3, 2])
-
-        with live_col1:
-            _render_threat_gauge(snap["last_threat_score"])
-
-            if snap["new_alert"]:
-                st.error(
-                    f"🚨 **THREAT DETECTED!** Total alerts this session: {snap['alert_count']}"
-                )
-                if st.session_state.alarm_enabled:
-                    _inject_alarm_beep()
-                shared.clear_new_alert()
-            elif snap["alert_count"] > 0:
-                st.warning(f"⚠️ {snap['alert_count']} alert(s) logged this session")
-            else:
-                st.success("✅ Monitoring active — no threats detected")
-
-        with live_col2:
-            summary_live = summarize_events(snap["suspicious_events"])
-            render_metric_cards(
-                snap["alert_count"],
-                len(summary_live),
-                len(snap["screenshots"]),
-            )
-
-        # Live threat timeline
-        if snap["threat_history"]:
-            st.plotly_chart(
-                build_threat_timeline(snap["threat_history"]),
-                use_container_width=True,
-            )
-
-        # Live screenshots
-        render_screenshot_grid(snap["screenshots"])
-
-        # No sleep/rerun loop here — the background thread processes video,
-        # and the user clicks 'Refresh Analytics' to fetch latest metrics from SharedState.
-
+        _webrtc_metrics_fragment(shared)
     else:
         st.session_state.camera_active = False
-        if snap["alert_count"] > 0:
+        if snap["alert_count"] > 0 or snap["threat_history"]:
             st.markdown("### 📊 Session Summary")
             render_analysis_panel()
         else:
             st.markdown(
                 "<div style='text-align:center;padding:40px;color:#888;'>"
-                "Click <strong>START</strong> to begin live surveillance</div>",
+                "Click <strong>START</strong> to begin live camera detection, or select <strong>Upload Video</strong> in the sidebar.</div>",
                 unsafe_allow_html=True,
             )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# LOCALHOST CAMERA — cv2.VideoCapture (unchanged)
+# LOCALHOST CAMERA — cv2.VideoCapture
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def render_live_camera(model):
     """Route to WebRTC (cloud) or cv2 (localhost) based on DEPLOYMENT_MODE."""
@@ -408,7 +475,10 @@ def render_live_camera(model):
         render_webrtc_camera(model)
         return
 
-    # ── Original localhost cv2 path (100% unchanged) ──────────────────────
+    if model is None:
+        st.error("❌ Cannot start Live Camera because the YOLOv8 model failed to load.")
+        return
+
     st.markdown(
         "<div class='card'><h2>📹 Live Camera</h2></div>",
         unsafe_allow_html=True,
@@ -426,6 +496,7 @@ def render_live_camera(model):
 
     frame_placeholder = st.empty()
     status_placeholder = st.empty()
+    alert_placeholder = st.empty()
 
     if st.session_state.run_camera:
         cap = cv2.VideoCapture(0)
@@ -442,7 +513,11 @@ def render_live_camera(model):
         if ENABLE_RECORDING:
             vid_path = VIDEO_OUTPUT_DIR / f"surveillance_{get_timestamp_string()}.avi"
             recorder = VideoRecorder(str(vid_path), (FRAME_WIDTH, FRAME_HEIGHT))
-            st.session_state.video_path = str(vid_path)
+            if recorder.active:
+                st.session_state.video_path = str(vid_path)
+            else:
+                st.warning("⚠️ Video recording failed to initialize; continuing without recording.")
+                recorder = None
 
         status_placeholder.info("🔄 Camera active — processing frames…")
 
@@ -450,23 +525,26 @@ def render_live_camera(model):
             while st.session_state.run_camera:
                 ok, frame = cap.read()
                 if not ok or frame is None:
+                    status_placeholder.warning("⚠️ Camera feed ended or returned an empty frame.")
                     break
 
-                annotated, detections, threat_score = process_frame(frame.copy(), get_model())
+                annotated, detections, threat_score = process_frame(frame.copy(), model)
                 st.session_state.threat_history.append(threat_score)
 
                 if should_alert(st.session_state.last_threat_score, threat_score, THREAT_THRESHOLD):
                     st.session_state.alert_count += 1
                     for det in detections:
                         st.session_state.suspicious_events.append(
-                            {"label": det["label"], "confidence": int(det["confidence"] * 100), "threat": int(det.get("threat", 0))}
+                            {
+                                "label": det["label"],
+                                "confidence": int(det["confidence"] * 100),
+                                "threat": int(det.get("threat", 0)),
+                            }
                         )
 
                 if threat_score >= THREAT_THRESHOLD:
-                    print("Alarm condition triggered", threat_score, THREAT_THRESHOLD)
                     if st.session_state.alarm_enabled and not st.session_state.alarm_active:
                         start_alarm()
-                        print("start_alarm called")
                     st.session_state.alarm_active = True
                     if (
                         time.time() - st.session_state.last_screenshot_time > 3.0
@@ -477,7 +555,6 @@ def render_live_camera(model):
                             st.session_state.screenshots.append(str(p))
                             st.session_state.last_screenshot_time = time.time()
                 elif st.session_state.alarm_active:
-                    print("Alarm stop requested", threat_score)
                     stop_alarm()
                     st.session_state.alarm_active = False
 
@@ -488,29 +565,35 @@ def render_live_camera(model):
                 rgb = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
 
                 if st.session_state.get("alarm_active", False):
-                    st.markdown(
+                    alert_placeholder.markdown(
                         "<div style='background:#ffdddd;border:2px solid #ff4d4f;"
                         "padding:12px 16px;margin-bottom:8px;border-radius:8px;"
-                        "font-weight:700;color:#a8071a;'>🚨 HIGH THREAT DETECTED - ALARM ACTIVE</div>",
+                        "font-weight:700;color:#a8071a;'>🚨 HEURISTIC THRESHOLD EXCEEDED - ALARM ACTIVE</div>",
                         unsafe_allow_html=True,
                     )
+                else:
+                    alert_placeholder.empty()
 
-                frame_placeholder.image(rgb, width='stretch')
+                frame_placeholder.image(rgb, use_container_width=True)
                 time.sleep(0.03)
-
+        except Exception as exc:
+            logger.exception("Local camera loop failed: %s", exc)
+            st.error(f"❌ Camera processing error: {exc}")
         finally:
             cap.release()
             if recorder:
                 recorder.stop()
             status_placeholder.success("✅ Camera stopped.")
 
-    if not st.session_state.run_camera and st.session_state.alert_count > 0:
+    if not st.session_state.run_camera and (
+        st.session_state.alert_count > 0 or st.session_state.threat_history
+    ):
         render_analysis_panel()
         if ENABLE_RECORDING and st.session_state.video_path:
             st.markdown("---")
             st.markdown("## 📹 Recorded Video")
             vp = Path(st.session_state.video_path)
-            if vp.exists():
+            if vp.exists() and vp.stat().st_size > 0:
                 with open(str(vp), "rb") as f:
                     st.download_button(
                         "📥 Download Recorded Video",
@@ -522,14 +605,19 @@ def render_live_camera(model):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# UPLOAD VIDEO MODE (unchanged)
+# UPLOAD VIDEO MODE
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def render_upload_mode(model):
     st.markdown(
         "<div class='card'><h2>📤 Upload Video</h2></div>",
         unsafe_allow_html=True,
     )
+    if model is None:
+        st.error("❌ Cannot analyze video because the YOLOv8 model failed to load.")
+        return
+
     uploaded = st.file_uploader(
         "Choose a video file", type=["mp4", "avi", "mov", "mkv"], key="video_upload"
     )
@@ -537,89 +625,127 @@ def render_upload_mode(model):
         return
 
     if st.button("🔍 Analyze Video", use_container_width=True, key="analyze_btn"):
-        tmp = Path(tempfile.gettempdir()) / uploaded.name
-        tmp.write_bytes(uploaded.getbuffer())
+        safe_suffix = Path(uploaded.name).suffix or ".mp4"
+        tmp_path: Optional[Path] = None
+        cap = None
 
         try:
-            cap = cv2.VideoCapture(str(tmp))
+            with tempfile.NamedTemporaryFile(delete=False, suffix=safe_suffix) as tmp_file:
+                tmp_file.write(uploaded.getbuffer())
+                tmp_path = Path(tmp_file.name)
+
+            cap = cv2.VideoCapture(str(tmp_path))
             if not cap.isOpened():
-                st.error("❌ Could not open the uploaded video.")
+                st.error("❌ Could not open the uploaded video file. Verify the video codec/format.")
                 return
 
             total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             progress = st.progress(0)
             status = st.empty()
+            preview = st.empty()
             status.info("🔄 Processing video…")
 
             reset_session_state()
-            count = 0
+            raw_count = 0
+            processed_count = 0
             last_shot = time.time() - 10
 
             while True:
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     break
-                count += 1
-                annotated, detections, threat_score = process_frame(frame.copy(), get_model())
+                raw_count += 1
+                if (raw_count - 1) % VIDEO_FRAME_STRIDE != 0:
+                    if total:
+                        progress.progress(min(raw_count / total, 1.0))
+                    continue
+
+                processed_count += 1
+                annotated, detections, threat_score = process_frame(frame.copy(), model)
                 st.session_state.threat_history.append(threat_score)
 
-                if threat_score > THREAT_THRESHOLD:
+                if processed_count == 1 or processed_count % 5 == 0:
+                    preview.image(
+                        cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
+                        caption=f"Frame {raw_count} · Heuristic Score: {threat_score}%",
+                        use_container_width=True,
+                    )
+
+                if threat_score >= THREAT_THRESHOLD:
                     st.session_state.alert_count += 1
                     for det in detections:
                         st.session_state.suspicious_events.append(
-                            {"label": det["label"], "confidence": int(det["confidence"] * 100), "threat": int(det["confidence"] * 100)}
+                            {
+                                "label": det["label"],
+                                "confidence": int(det["confidence"] * 100),
+                                "threat": int(det.get("threat", 0)),
+                            }
                         )
                     if time.time() - last_shot > 2.0:
                         p = capture_snapshot(annotated, SNAPSHOT_OUTPUT_DIR, "upload_alert")
                         if p:
                             st.session_state.screenshots.append(str(p))
                             last_shot = time.time()
-                            if len(st.session_state.screenshots) > 20:
+                            while len(st.session_state.screenshots) > MAX_SCREENSHOTS:
                                 oldest_shot = st.session_state.screenshots.pop(0)
                                 try:
-                                    import os
                                     if os.path.exists(oldest_shot):
                                         os.remove(oldest_shot)
-                                except Exception:
-                                    pass
+                                except OSError as exc:
+                                    logger.warning("Failed removing old snapshot %s: %s", oldest_shot, exc)
 
                 if total:
-                    progress.progress(min(count / total, 1.0))
+                    progress.progress(min(raw_count / total, 1.0))
 
+            if processed_count == 0:
+                st.error("❌ Uploaded file contained 0 readable video frames.")
+                return
+
+            st.session_state.processed_video_frames = processed_count
             st.session_state.analysis_complete = True
             st.session_state.upload_results = True
-            status.success("✅ Video analysis complete.")
+            status.success(f"✅ Video analysis complete ({processed_count} frame(s) analyzed).")
         except Exception as exc:
-            st.error(f"❌ Error: {exc}")
+            logger.exception("Uploaded video analysis failed: %s", exc)
+            st.error(f"❌ Error analyzing video: {exc}")
         finally:
-            try:
-                cap.release()
-            except Exception:
-                pass
-            if tmp.exists():
-                tmp.unlink()
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception as exc:
+                    logger.warning("Error releasing VideoCapture: %s", exc)
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError as exc:
+                    logger.warning("Failed deleting temp video %s: %s", tmp_path, exc)
 
     if st.session_state.upload_results:
-        if st.session_state.alert_count > 0:
-            render_analysis_panel()
-        else:
-            st.info("No threats detected in the uploaded video.")
+        if st.session_state.alert_count == 0:
+            st.info(
+                f"Analyzed {st.session_state.processed_video_frames} frame(s): "
+                f"no frames reached the experimental alert threshold ({THREAT_THRESHOLD}%)."
+            )
+        render_analysis_panel()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # MAIN
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def main():
     init_session_state()
-    render_main_header()
+    model, model_error = get_model_status()
+    render_main_header(model, model_error)
 
     with st.sidebar:
+        if LOGO_FILE.exists() and LOGO_FILE.stat().st_size > 0:
+            st.image(str(LOGO_FILE), width=56)
         st.title("⚙️ Controls")
         mode = st.radio("Select mode", ["Live Camera", "Upload Video"], key="mode_radio")
         st.markdown("---")
         if not DEPLOYMENT_MODE:
-            # In cloud mode the alarm checkbox lives inside render_webrtc_camera
             st.session_state.alarm_enabled = st.checkbox(
                 "🔔 Enable alarm",
                 value=st.session_state.alarm_enabled,
@@ -627,19 +753,20 @@ def main():
             )
         mode_label = "ON ☁️ (WebRTC camera)" if DEPLOYMENT_MODE else "OFF 🖥️ (local webcam)"
         st.markdown(f"**Deployment mode:** {mode_label}")
+        st.markdown(f"**Alert threshold (heuristic):** {THREAT_THRESHOLD}%")
         st.markdown("---")
         st.caption(f"Snapshots: {SNAPSHOT_OUTPUT_DIR}")
         st.caption(f"Reports: {REPORT_OUTPUT_DIR}")
 
     if mode == "Live Camera":
-        render_live_camera(None)
+        render_live_camera(model)
     else:
-        render_upload_mode(None)
+        render_upload_mode(model)
 
     st.markdown("---")
     st.markdown(
         "<div style='text-align:center;color:gray;font-size:12px;'>"
-        "AI Surveillance System · YOLOv8 · Streamlit · streamlit-webrtc"
+        "HawkEye AI Surveillance System · YOLOv8 · Streamlit · streamlit-webrtc · Experimental Heuristic Demo"
         "</div>",
         unsafe_allow_html=True,
     )

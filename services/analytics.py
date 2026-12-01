@@ -10,13 +10,13 @@ def build_threat_timeline(threat_history):
             mode="lines+markers",
             marker=dict(color="#1f77b4"),
             line=dict(shape="spline", smoothing=0.7),
-            name="Threat Score",
+            name="Heuristic Score",
         )
     )
     fig.update_layout(
-        title="Threat Timeline",
-        xaxis_title="Frame",
-        yaxis_title="Threat %",
+        title="Experimental Threat-Heuristic Timeline",
+        xaxis_title="Processed Frame",
+        yaxis_title="Heuristic Score %",
         yaxis=dict(range=[0, 100]),
         template="plotly_white",
         margin=dict(t=40, b=20, l=20, r=20),
@@ -35,5 +35,5 @@ def build_risk_pie(summary):
     fig = go.Figure(
         go.Pie(labels=labels, values=values, hole=0.4, textinfo="percent+label")
     )
-    fig.update_layout(title="Event Distribution", margin=dict(t=40, b=20, l=20, r=20))
+    fig.update_layout(title="Detected Event Distribution", margin=dict(t=40, b=20, l=20, r=20))
     return fig

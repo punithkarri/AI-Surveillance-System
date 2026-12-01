@@ -1,8 +1,7 @@
-from pathlib import Path
 import pandas as pd
 
-from utils.helpers import ensure_folder, get_timestamp_string
 from config.settings import REPORT_OUTPUT_DIR, THREAT_CLASS_SCORES
+from utils.helpers import ensure_folder, get_timestamp_string
 
 
 def summarize_events(events):
@@ -11,7 +10,11 @@ def summarize_events(events):
         label = event.get("label") or event.get("object_name") or "unknown"
         threat = int(event.get("threat", event.get("confidence", 0)))
         if label not in summary:
-            summary[label] = {"count": 1, "max_threat": threat, "risk": "HIGH" if label in THREAT_CLASS_SCORES else "LOW"}
+            summary[label] = {
+                "count": 1,
+                "max_threat": threat,
+                "risk": "HIGH" if label in THREAT_CLASS_SCORES else "LOW",
+            }
         else:
             summary[label]["count"] += 1
             summary[label]["max_threat"] = max(summary[label]["max_threat"], threat)
@@ -21,17 +24,20 @@ def summarize_events(events):
 def export_csv_report(summary, alert_count, screenshot_count):
     rows = []
     for label, data in summary.items():
-        rows.append({
-            "Event": label,
-            "Count": data["count"],
-            "Max Threat": data["max_threat"],
-            "Risk": data["risk"],
-        })
+        rows.append(
+            {
+                "Event": label,
+                "Count": data["count"],
+                "Max Heuristic Threat %": data["max_threat"],
+                "Heuristic Risk": data["risk"],
+            }
+        )
     df = pd.DataFrame(rows)
     header = {
         "Report generated": [get_timestamp_string()],
         "Total alerts": [alert_count],
         "Screenshots": [screenshot_count],
+        "Disclaimer": ["Experimental demonstration heuristic only - not a validated security assessment"],
     }
     header_df = pd.DataFrame(header)
     result = header_df.to_csv(index=False) + "\n" + df.to_csv(index=False)
@@ -39,17 +45,23 @@ def export_csv_report(summary, alert_count, screenshot_count):
 
 
 def export_txt_report(summary, alert_count, screenshot_count):
-    lines = ["AI SURVEILLANCE REPORT", "=" * 40, f"Generated: {get_timestamp_string()}", ""]
-    lines.append(f"Total alerts: {alert_count}")
-    lines.append(f"Screenshots: {screenshot_count}")
-    lines.append("")
-    lines.append("DETECTED EVENTS:")
-    lines.append("-")
+    lines = [
+        "AI SURVEILLANCE REPORT (EXPERIMENTAL HEURISTIC)",
+        "=" * 48,
+        f"Generated: {get_timestamp_string()}",
+        "Note: Scores reflect an experimental demonstration heuristic, not a validated security assessment.",
+        "",
+        f"Total alerts: {alert_count}",
+        f"Screenshots: {screenshot_count}",
+        "",
+        "DETECTED EVENTS:",
+        "-",
+    ]
     for label, data in summary.items():
         lines.append(f"{label.upper()}")
         lines.append(f"  Count: {data['count']}")
-        lines.append(f"  Max Threat: {data['max_threat']}%")
-        lines.append(f"  Risk: {data['risk']}")
+        lines.append(f"  Max Heuristic Threat: {data['max_threat']}%")
+        lines.append(f"  Heuristic Risk: {data['risk']}")
         lines.append("")
     return "\n".join(lines).encode("utf-8")
 

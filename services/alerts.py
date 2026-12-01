@@ -1,3 +1,4 @@
+import logging
 import os
 import threading
 import time
@@ -9,25 +10,31 @@ try:
 except ImportError:
     winsound = None
 
-# pygame for cross-platform audio playback
-try:
-    import pygame
-    PYGAME_AVAILABLE = True
-except Exception as e:
-    print(f"pygame import failed: {e}")
-    pygame = None
-    PYGAME_AVAILABLE = False
+from config.settings import ALARM_COOLDOWN_SECONDS, ALARM_SOUND_FILE, DEPLOYMENT_MODE
+from utils.helpers import ensure_folder, get_timestamp_string
+
+logger = logging.getLogger(__name__)
+
+# pygame for local desktop audio playback (skipped in headless cloud/Docker mode)
+PYGAME_AVAILABLE = False
+pygame = None
+if not DEPLOYMENT_MODE:
+    try:
+        import pygame as _pygame
+
+        pygame = _pygame
+        PYGAME_AVAILABLE = True
+    except Exception as exc:
+        logger.warning("pygame unavailable for local audio alerts: %s", exc)
 
 try:
     import numpy as np
+
     NUMPY_AVAILABLE = True
-except Exception as e:
-    print(f"numpy import failed: {e}")
+except Exception as exc:
+    logger.warning("numpy import failed in alerts module: %s", exc)
     np = None
     NUMPY_AVAILABLE = False
-
-from config.settings import ALARM_SOUND_FILE, ALARM_COOLDOWN_SECONDS
-from utils.helpers import ensure_folder, get_timestamp_string
 
 # Global alarm state
 _alarm_playing = False
@@ -42,9 +49,9 @@ def _initialize_mixer_once():
     try:
         pygame.mixer.init()
         _mixer_initialized = True
-        print("pygame mixer initialized")
-    except Exception as e:
-        print(f"pygame mixer initialization failed: {e}")
+        logger.info("pygame mixer initialized")
+    except Exception as exc:
+        logger.warning("pygame mixer initialization failed: %s", exc)
         PYGAME_AVAILABLE = False
         _mixer_initialized = False
 
@@ -65,55 +72,51 @@ def _play_pygame_alarm():
     try:
         sound = None
         if PYGAME_AVAILABLE and _mixer_initialized:
-            print("Alarm path:", ALARM_SOUND_FILE)
             if ALARM_SOUND_FILE.exists() and ALARM_SOUND_FILE.stat().st_size > 0:
                 try:
                     sound = pygame.mixer.Sound(str(ALARM_SOUND_FILE))
-                    print("Loaded alarm sound file")
-                except Exception as e:
-                    print(f"Failed to load alarm sound file: {e}")
+                except Exception as exc:
+                    logger.warning("Failed to load alarm sound file %s: %s", ALARM_SOUND_FILE, exc)
                     sound = None
             else:
-                print("Alarm sound file missing or empty", ALARM_SOUND_FILE)
+                logger.warning("Alarm sound file missing or empty: %s", ALARM_SOUND_FILE)
 
         if sound is None and PYGAME_AVAILABLE and NUMPY_AVAILABLE:
             sound = _make_beep_sound()
-            print("Using generated beep sound fallback")
 
         if sound is not None:
             sound.play(loops=-1)
-            print("Playing alarm")
             while _alarm_playing:
                 time.sleep(0.1)
             try:
                 pygame.mixer.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Error stopping pygame mixer: %s", exc)
         elif os.name == "nt":
-            print("Falling back to winsound alarm")
             _play_windows_alarm()
         else:
-            print("No alarm backend available")
+            logger.info("No local audio backend available for alarm playback")
             while _alarm_playing:
                 time.sleep(0.25)
-    except Exception as e:
-        print(f"Alarm playback error: {e}")
+    except Exception as exc:
+        logger.exception("Alarm playback error: %s", exc)
         _play_windows_alarm()
 
 
 def _play_windows_alarm():
     """Play a short beep sequence using winsound (Windows only)."""
     global _alarm_playing
+    if not winsound:
+        return
     try:
-        if winsound:
-            while _alarm_playing:
-                winsound.Beep(1000, 300)
-                if not _alarm_playing:
-                    break
-                winsound.Beep(1200, 300)
-                time.sleep(0.1)
-    except Exception:
-        pass
+        while _alarm_playing:
+            winsound.Beep(1000, 300)
+            if not _alarm_playing:
+                break
+            winsound.Beep(1200, 300)
+            time.sleep(0.1)
+    except Exception as exc:
+        logger.warning("winsound playback failed: %s", exc)
 
 
 def start_alarm():
@@ -121,11 +124,9 @@ def start_alarm():
     global _alarm_playing, _alarm_thread
 
     if _alarm_playing:
-        print("Alarm already playing, skip start")
         return
     _alarm_playing = True
 
-    print("Starting alarm")
     if PYGAME_AVAILABLE:
         _alarm_thread = threading.Thread(target=_play_pygame_alarm, daemon=True)
         _alarm_thread.start()
@@ -133,20 +134,19 @@ def start_alarm():
         _alarm_thread = threading.Thread(target=_play_windows_alarm, daemon=True)
         _alarm_thread.start()
     else:
-        print("No audio backend available to start alarm")
+        logger.info("No audio backend available to start local alarm")
 
 
 def stop_alarm():
     """Stop the currently playing alarm."""
     global _alarm_playing, _alarm_thread
-    print("Stopping alarm")
     _alarm_playing = False
 
     if pygame and pygame.mixer.get_init():
         try:
             pygame.mixer.stop()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Error stopping pygame mixer: %s", exc)
 
     if _alarm_thread and _alarm_thread.is_alive():
         _alarm_thread.join(timeout=1.0)
@@ -169,8 +169,13 @@ def capture_snapshot(frame, output_dir, name_prefix="alert"):
     path = output_dir / filename
     try:
         import cv2
-        cv2.imwrite(str(path), frame)
-    except Exception:
+
+        ok = cv2.imwrite(str(path), frame)
+        if not ok:
+            logger.error("cv2.imwrite failed for snapshot %s", path)
+            return None
+    except Exception as exc:
+        logger.exception("Snapshot capture failed for %s: %s", path, exc)
         return None
     return path
 

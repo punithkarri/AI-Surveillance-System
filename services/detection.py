@@ -1,6 +1,9 @@
-import cv2
+import logging
 import math
 from pathlib import Path
+from typing import Optional
+
+import cv2
 from ultralytics import YOLO
 
 from config.settings import (
@@ -9,18 +12,41 @@ from config.settings import (
     FALLBACK_MODEL_NAME,
     FRAME_HEIGHT,
     FRAME_WIDTH,
+    MODELS_DIR,
     THREAT_CLASS_SCORES,
+    YOLO_IMGSZ,
 )
 
+logger = logging.getLogger(__name__)
 
-def load_model(model_path: Path = None):
-    model_path = model_path or DEFAULT_MODEL_PATH
-    try:
-        return YOLO(str(model_path))
-    except FileNotFoundError:
-        return YOLO(FALLBACK_MODEL_NAME)
-    except Exception:
-        return YOLO(FALLBACK_MODEL_NAME)
+
+def load_model(model_path: Optional[Path] = None):
+    """Load the YOLOv8 model from disk, validating against empty/corrupt files."""
+    target_path = Path(model_path or DEFAULT_MODEL_PATH)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if target_path.exists() and target_path.stat().st_size == 0:
+        logger.warning("Removing empty 0-byte model file at %s", target_path)
+        target_path.unlink()
+
+    candidates = [str(target_path)]
+    fallback_path = MODELS_DIR / f"{FALLBACK_MODEL_NAME}.pt"
+    if str(fallback_path) != str(target_path):
+        candidates.append(str(fallback_path))
+
+    last_error: Optional[Exception] = None
+    for candidate in candidates:
+        try:
+            logger.info("Loading YOLO model from %s", candidate)
+            model = YOLO(candidate)
+            return model
+        except Exception as exc:
+            logger.exception("Failed loading YOLO model from %s", candidate)
+            last_error = exc
+
+    raise RuntimeError(
+        f"Unable to load YOLOv8 model ({target_path}). Last error: {last_error}"
+    ) from last_error
 
 
 def _bbox_center(bbox: tuple) -> tuple[float, float]:
@@ -49,7 +75,11 @@ def _base_threat(label: str, confidence: float) -> int:
     return min(int(base * confidence), 100)
 
 
-def calculate_threat_score(detections):
+def calculate_threat_score(detections) -> int:
+    """Experimental demonstration heuristic based on COCO detections and proximity.
+
+    This is NOT a validated security or risk assessment model.
+    """
     threat = 0
     persons = [det for det in detections if det["label"] == "person"]
     objects = [det for det in detections if det["label"] != "person"]
@@ -57,7 +87,7 @@ def calculate_threat_score(detections):
     for det in detections:
         threat += _base_threat(det["label"], det["confidence"])
 
-    # Suspicious multi-person gathering
+    # Heuristic multi-person proximity boost
     if len(persons) >= 2:
         crowd_bonus = min(len(persons) * 5, 20)
         threat += crowd_bonus
@@ -72,7 +102,7 @@ def calculate_threat_score(detections):
                 elif dist < FRAME_WIDTH * 0.45:
                     threat += 8
 
-    # Person + suspicious object proximity
+    # Person + object proximity heuristic
     for person in persons:
         pc = _bbox_center(person["bbox"])
         for obj in objects:
@@ -88,7 +118,7 @@ def calculate_threat_score(detections):
                 else:
                     threat += 6
 
-    # Person + object combination boosts
+    # Person + object co-occurrence boosts
     if persons and any(obj["label"] == "cell phone" for obj in objects):
         threat += 26
     if persons and any(obj["label"] == "laptop" for obj in objects):
@@ -96,7 +126,7 @@ def calculate_threat_score(detections):
     if persons and any(obj["label"] in {"backpack", "handbag"} for obj in objects):
         threat += 12
 
-    # Crowd detection dynamic boost
+    # Crowd count heuristic boost
     if len(persons) >= 4:
         threat += 18
     if len(persons) >= 6:
@@ -120,48 +150,59 @@ def draw_boxes(frame, detections):
             color = (0, 255, 0)
 
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 3)
-        label_text = f"{label} {conf:.2f} | T {threat}%"
+        label_text = f"{label} {conf:.2f} | H {threat}%"
         text_size = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)[0]
-        cv2.rectangle(frame, (x1, y1 - 30), (x1 + text_size[0] + 12, y1), color, -1)
-        cv2.putText(frame, label_text, (x1 + 5, y1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        label_y = max(y1, 30)
+        cv2.rectangle(frame, (x1, label_y - 30), (x1 + text_size[0] + 12, label_y), color, -1)
+        cv2.putText(
+            frame,
+            label_text,
+            (x1 + 5, label_y - 8),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (255, 255, 255),
+            2,
+        )
     return frame
 
 
 def process_frame(frame, model):
-    if frame is None or model is None:
-        return frame, [], 0
+    if frame is None:
+        raise ValueError("Cannot process an empty frame.")
+    if model is None:
+        raise RuntimeError("YOLOv8 model is not loaded.")
 
     frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT))
 
     try:
-        results = model(frame, verbose=False, conf=CONFIDENCE_THRESHOLD, imgsz=640, half=False)
-    except Exception:
-        return frame, [], 0
+        results = model(frame, verbose=False, conf=CONFIDENCE_THRESHOLD, imgsz=YOLO_IMGSZ, half=False)
+    except Exception as exc:
+        logger.exception("YOLO inference failed")
+        raise RuntimeError(f"YOLO inference failed: {exc}") from exc
 
     detections = []
     for result in results:
-        if not hasattr(result, "boxes"):
+        if not hasattr(result, "boxes") or result.boxes is None:
             continue
         for box in result.boxes:
-            try:
-                xyxy = box.xyxy
-                if xyxy is None or len(xyxy) == 0:
-                    continue
-                bbox = tuple(map(int, xyxy[0].tolist()))
-                cls_id = int(box.cls[0])
-                conf = float(box.conf[0])
-                if conf < CONFIDENCE_THRESHOLD:
-                    continue
-                label = model.names[cls_id] if hasattr(model, "names") else str(cls_id)
-                label = _normalize_label(label, bbox)
-                detections.append({
+            xyxy = box.xyxy
+            if xyxy is None or len(xyxy) == 0:
+                continue
+            bbox = tuple(map(int, xyxy[0].tolist()))
+            cls_id = int(box.cls[0])
+            conf = float(box.conf[0])
+            if conf < CONFIDENCE_THRESHOLD:
+                continue
+            label = model.names[cls_id] if hasattr(model, "names") else str(cls_id)
+            label = _normalize_label(label, bbox)
+            detections.append(
+                {
                     "label": label,
                     "confidence": conf,
                     "bbox": bbox,
                     "threat": _base_threat(label, conf),
-                })
-            except Exception:
-                continue
+                }
+            )
 
     threat_score = calculate_threat_score(detections)
     annotated_frame = draw_boxes(frame.copy(), detections)

@@ -1,5 +1,9 @@
-import streamlit as st
+import logging
 from pathlib import Path
+
+import streamlit as st
+
+logger = logging.getLogger(__name__)
 
 
 def inject_custom_css():
@@ -44,17 +48,17 @@ def render_metric_cards(alert_count: int, event_count: int, screenshot_count: in
         st.markdown('<div class="card">', unsafe_allow_html=True)
         st.markdown("### 🚨 Alerts")
         st.markdown(f'<div class="metric">{alert_count}</div>', unsafe_allow_html=True)
-        st.markdown('</div>', unsafe_allow_html=True)
+        st.markdown("</div>", unsafe_allow_html=True)
     with col2:
         st.markdown('<div class="card">', unsafe_allow_html=True)
         st.markdown("### ⚠️ Events")
         st.markdown(f'<div class="metric">{event_count}</div>', unsafe_allow_html=True)
-        st.markdown('</div>', unsafe_allow_html=True)
+        st.markdown("</div>", unsafe_allow_html=True)
     with col3:
         st.markdown('<div class="card">', unsafe_allow_html=True)
         st.markdown("### 📸 Screenshots")
         st.markdown(f'<div class="metric">{screenshot_count}</div>', unsafe_allow_html=True)
-        st.markdown('</div>', unsafe_allow_html=True)
+        st.markdown("</div>", unsafe_allow_html=True)
 
 
 def render_event_cards(summary: dict):
@@ -69,8 +73,8 @@ def render_event_cards(summary: dict):
                 <div class="event-card">
                     <strong>{label.upper()}</strong><br>
                     Count: {data['count']}<br>
-                    Max Threat: {data['max_threat']}%<br>
-                    Risk: {'HIGH' if data['risk'] == 'HIGH' else 'LOW'}
+                    Max Heuristic Threat: {data['max_threat']}%<br>
+                    Heuristic Risk: {'HIGH' if data['risk'] == 'HIGH' else 'LOW'}
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -86,9 +90,10 @@ def render_screenshot_grid(image_paths):
         try:
             image = Path(path)
             with cols[idx % 3]:
-                if image.exists():
+                if image.exists() and image.stat().st_size > 0:
                     st.image(str(image), caption=image.name, use_container_width=True)
                 else:
-                    st.markdown(f"*Missing image: {path}*")
-        except Exception:
-            st.markdown(f"*Unable to load screenshot: {path}*")
+                    st.warning(f"Missing screenshot: {image.name}")
+        except Exception as exc:
+            logger.exception("Failed loading screenshot %s: %s", path, exc)
+            st.warning(f"Unable to load screenshot {path}: {exc}")
