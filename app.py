@@ -61,7 +61,8 @@ WEBRTC_AVAILABLE = False
 WEBRTC_IMPORT_ERROR: Optional[str] = None
 if DEPLOYMENT_MODE:
     try:
-        from streamlit_webrtc import RTCConfiguration, WebRtcMode, webrtc_streamer
+        from streamlit_webrtc import WebRtcMode, webrtc_streamer
+        from services.webrtc_config import WebRtcIceStatus, resolve_webrtc_ice_status
         from services.webrtc_processor import SharedState, SurveillanceProcessor
 
         WEBRTC_AVAILABLE = True
@@ -77,24 +78,6 @@ st.set_page_config(
     layout="wide",
 )
 inject_custom_css()
-
-# ── WebRTC STUN configuration ─────────────────────────────────────────────────
-RTC_CONFIG = None
-if WEBRTC_AVAILABLE:
-    RTC_CONFIG = RTCConfiguration(
-        {
-            "iceServers": [
-                {
-                    "urls": [
-                        "stun:stun.l.google.com:19302",
-                        "stun:stun1.l.google.com:19302",
-                        "stun:stun2.l.google.com:19302",
-                        "stun:stun3.l.google.com:19302",
-                    ]
-                }
-            ]
-        }
-    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -167,7 +150,7 @@ def reset_session_state():
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def render_main_header(model, model_error: Optional[str]):
+def render_main_header(model, model_error: Optional[str], ice_status: Optional["WebRtcIceStatus"] = None):
     title_col1, title_col2 = st.columns([1, 10])
     with title_col1:
         if LOGO_FILE.exists() and LOGO_FILE.stat().st_size > 0:
@@ -204,10 +187,14 @@ def render_main_header(model, model_error: Optional[str]):
                 st.error(f"❌ Model Load Failed: {model_error}")
         with col3:
             if DEPLOYMENT_MODE:
-                if WEBRTC_AVAILABLE:
-                    st.success(f"✅ WebRTC & OpenCV {cv2.__version__} Ready")
-                else:
+                if not WEBRTC_AVAILABLE:
                     st.error(f"❌ WebRTC Unavailable: {WEBRTC_IMPORT_ERROR}")
+                elif ice_status and ice_status.turn_configured:
+                    st.success(f"✅ WebRTC ({ice_status.provider}) & OpenCV {cv2.__version__} Ready")
+                elif ice_status and ice_status.error:
+                    st.warning(f"⚠️ WebRTC STUN-Only ({ice_status.error}) · OpenCV {cv2.__version__}")
+                else:
+                    st.warning(f"⚠️ WebRTC STUN-Only (No TURN Relay Secret) · OpenCV {cv2.__version__}")
             else:
                 st.success(f"✅ OpenCV {cv2.__version__} Ready")
 
@@ -385,7 +372,7 @@ def _webrtc_metrics_fragment(shared: "SharedState"):
     _render_webrtc_live_metrics(shared)
 
 
-def render_webrtc_camera(model):
+def render_webrtc_camera(model, ice_status: Optional["WebRtcIceStatus"] = None):
     """Cloud live camera using streamlit-webrtc."""
     if not WEBRTC_AVAILABLE:
         st.error(
@@ -401,11 +388,22 @@ def render_webrtc_camera(model):
         "<div class='card'><h2>📹 Live Browser Camera</h2></div>",
         unsafe_allow_html=True,
     )
-    st.info(
-        "🌐 **Cloud Camera Mode** — Click **START** below and allow browser webcam access. "
-        "If corporate firewalls or symmetric NAT block WebRTC peer connections (no TURN server configured), "
-        "switch to **Upload Video** in the sidebar."
-    )
+
+    if ice_status and ice_status.turn_configured:
+        st.info(
+            f"🌐 **Cloud Camera Mode ({ice_status.provider})** — Click **START** below and allow "
+            "browser webcam access when prompted. If your network blocks WebRTC, switch to **Upload Video** in the sidebar."
+        )
+    else:
+        st.warning(
+            "⚠️ **STUN-Only Mode (No TURN Relay Configured):** Hugging Face Spaces containers sit behind "
+            "cloud NAT/UDP restrictions, so WebRTC camera connections usually time out without a TURN relay. "
+            "Configure `CLOUDFLARE_TURN_KEY_ID` + `CLOUDFLARE_TURN_KEY_API_TOKEN` (free tier) or "
+            "`METERED_TURN_DOMAIN` + `METERED_TURN_API_KEY` in Space Settings → Variables and secrets, "
+            "or use **Upload Video** in the sidebar."
+        )
+        if ice_status and ice_status.error:
+            st.error(f"TURN configuration error: {ice_status.error}")
 
     if st.session_state.webrtc_shared_state is None:
         st.session_state.webrtc_shared_state = SharedState()
@@ -426,10 +424,14 @@ def render_webrtc_camera(model):
             key="webrtc_alarm_chk",
         )
 
+    frontend_rtc = ice_status.frontend_rtc_configuration if ice_status else None
+    server_rtc = ice_status.server_rtc_configuration if ice_status else None
+
     ctx = webrtc_streamer(
         key="surveillance-webrtc",
         mode=WebRtcMode.SENDRECV,
-        rtc_configuration=RTC_CONFIG,
+        frontend_rtc_configuration=frontend_rtc,
+        server_rtc_configuration=server_rtc,
         video_processor_factory=lambda: SurveillanceProcessor(model, shared),
         media_stream_constraints={
             "video": {"width": {"ideal": FRAME_WIDTH}, "height": {"ideal": FRAME_HEIGHT}},
@@ -439,6 +441,7 @@ def render_webrtc_camera(model):
     )
 
     streaming = bool(ctx and ctx.state.playing)
+    signalling = bool(ctx and ctx.state.signalling)
     snap = shared.snapshot()
 
     st.session_state.threat_history = snap["threat_history"]
@@ -451,6 +454,19 @@ def render_webrtc_camera(model):
     if streaming:
         st.session_state.camera_active = True
         _webrtc_metrics_fragment(shared)
+    elif signalling:
+        st.session_state.camera_active = False
+        if ice_status and ice_status.turn_configured:
+            st.info(
+                f"🔄 Negotiating WebRTC peer connection via **{ice_status.provider}**... "
+                "Please allow camera access if prompted."
+            )
+        else:
+            st.warning(
+                "🔄 Attempting STUN-only WebRTC negotiation... If this times out with "
+                "*'Connection is taking longer than expected'*, add TURN relay secrets in Space Settings "
+                "or switch to **Upload Video**."
+            )
     else:
         st.session_state.camera_active = False
         if snap["alert_count"] > 0 or snap["threat_history"]:
@@ -469,10 +485,10 @@ def render_webrtc_camera(model):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def render_live_camera(model):
+def render_live_camera(model, ice_status: Optional["WebRtcIceStatus"] = None):
     """Route to WebRTC (cloud) or cv2 (localhost) based on DEPLOYMENT_MODE."""
     if DEPLOYMENT_MODE:
-        render_webrtc_camera(model)
+        render_webrtc_camera(model, ice_status)
         return
 
     if model is None:
@@ -737,7 +753,8 @@ def render_upload_mode(model):
 def main():
     init_session_state()
     model, model_error = get_model_status()
-    render_main_header(model, model_error)
+    ice_status = resolve_webrtc_ice_status() if (DEPLOYMENT_MODE and WEBRTC_AVAILABLE) else None
+    render_main_header(model, model_error, ice_status)
 
     with st.sidebar:
         if LOGO_FILE.exists() and LOGO_FILE.stat().st_size > 0:
@@ -753,13 +770,15 @@ def main():
             )
         mode_label = "ON ☁️ (WebRTC camera)" if DEPLOYMENT_MODE else "OFF 🖥️ (local webcam)"
         st.markdown(f"**Deployment mode:** {mode_label}")
+        if ice_status is not None:
+            st.markdown(f"**WebRTC ICE:** {ice_status.provider}")
         st.markdown(f"**Alert threshold (heuristic):** {THREAT_THRESHOLD}%")
         st.markdown("---")
         st.caption(f"Snapshots: {SNAPSHOT_OUTPUT_DIR}")
         st.caption(f"Reports: {REPORT_OUTPUT_DIR}")
 
     if mode == "Live Camera":
-        render_live_camera(model)
+        render_live_camera(model, ice_status)
     else:
         render_upload_mode(model)
 

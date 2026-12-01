@@ -296,7 +296,8 @@ HawkEye is configured for free-tier Hugging Face Spaces deployment (`cpu-basic`)
 2. Create or connect a Hugging Face Space (`sdk: docker`)
 3. Add `HF_TOKEN` to GitHub repository Secrets
 4. Add `DEPLOYMENT_MODE=true` in Space variables/secrets (auto-detected via `SPACE_ID` as well)
-5. Push to `main` — `.github/workflows/huggingface.yml` syncs the Docker deployment automatically
+5. **Configure a TURN relay for Live Browser Camera (recommended):** Hugging Face Spaces containers sit behind cloud NAT/UDP restrictions, so STUN-only WebRTC usually times out. Add free-tier **Cloudflare Realtime TURN** secrets (`CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_KEY_API_TOKEN`) or **Metered TURN** secrets (`METERED_TURN_DOMAIN` and `METERED_TURN_API_KEY`) in Space **Settings → Variables and secrets** (never commit credentials).
+6. Push to `main` — `.github/workflows/huggingface.yml` syncs the Docker deployment automatically
 
 **Manual deployment:**
 ```bash
