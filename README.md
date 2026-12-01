@@ -28,7 +28,7 @@ pinned: false
 
 <br/>
 
-[![Live Demo](https://img.shields.io/badge/🚀%20Live%20Demo-Hugging%20Face%20Spaces-FFD21E?style=for-the-badge)](https://huggingface.co/spaces/punithkarri/AI-Surveillance-System)
+[![Live Demo](https://img.shields.io/badge/🚀%20Live%20Demo-Hugging%20Face%20Spaces-FFD21E?style=for-the-badge)](https://huggingface.co/spaces/karripunith/ai-surveillance-system)
 
 </div>
 
@@ -239,6 +239,8 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
+> **OpenCV Note:** `ultralytics` declares `opencv-python>=4.6.0` in its package metadata, while the Docker container removes `opencv-python` and retains `opencv-python-headless==4.11.0.86` to avoid X11/Qt GUI library overhead. `pip check` will flag that metadata mismatch, but `cv2` and `ultralytics` runtime imports and inference work normally.
+
 **4. Configure environment variables**
 ```bash
 cp .env.example .env
@@ -439,7 +441,7 @@ Please follow conventional commits and keep PRs focused and minimal.
 
 [![GitHub](https://img.shields.io/badge/GitHub-punithkarri-181717?style=for-the-badge&logo=github)](https://github.com/punithkarri)
 [![Portfolio](https://img.shields.io/badge/Portfolio-Live-4f46e5?style=for-the-badge&logo=vercel)](https://karri-punith.vercel.app/)
-[![Hugging Face](https://img.shields.io/badge/🤗%20Hugging%20Face-punithkarri-FFD21E?style=for-the-badge)](https://huggingface.co/punithkarri)
+[![Hugging Face](https://img.shields.io/badge/🤗%20Hugging%20Face-karripunith-FFD21E?style=for-the-badge)](https://huggingface.co/karripunith)
 
 </div>
 

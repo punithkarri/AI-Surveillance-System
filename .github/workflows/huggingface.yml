@@ -34,7 +34,7 @@ jobs:
               raise RuntimeError("HF_TOKEN secret is not configured.")
 
           api = HfApi(token=token)
-          repo_id = "punithkarri/AI-Surveillance-System"
+          repo_id = "karripunith/ai-surveillance-system"
 
           # Clean legacy files from earlier Streamlit-SDK deployments if present
           STALE_HF_PATHS = [
