@@ -1,7 +1,16 @@
 import pandas as pd
 
-from config.settings import REPORT_OUTPUT_DIR, THREAT_CLASS_SCORES
+from config.settings import REPORT_OUTPUT_DIR, THREAT_THRESHOLD
 from utils.helpers import ensure_folder, get_timestamp_string
+
+
+def classify_heuristic_risk(threat_score: int) -> str:
+    """Classify experimental heuristic score into LOW / MEDIUM / HIGH."""
+    if threat_score >= THREAT_THRESHOLD:
+        return "HIGH"
+    if threat_score >= 35:
+        return "MEDIUM"
+    return "LOW"
 
 
 def summarize_events(events):
@@ -13,11 +22,12 @@ def summarize_events(events):
             summary[label] = {
                 "count": 1,
                 "max_threat": threat,
-                "risk": "HIGH" if label in THREAT_CLASS_SCORES else "LOW",
+                "risk": classify_heuristic_risk(threat),
             }
         else:
             summary[label]["count"] += 1
             summary[label]["max_threat"] = max(summary[label]["max_threat"], threat)
+            summary[label]["risk"] = classify_heuristic_risk(summary[label]["max_threat"])
     return summary
 
 

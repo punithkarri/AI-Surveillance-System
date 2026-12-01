@@ -37,7 +37,14 @@ from config.settings import (
     VIDEO_FRAME_STRIDE,
     VIDEO_OUTPUT_DIR,
 )
-from services.alerts import capture_snapshot, should_alert, start_alarm, stop_alarm
+from services.alerts import (
+    capture_snapshot,
+    ensure_alarm_sound,
+    load_alarm_audio_bytes,
+    should_alert,
+    start_alarm,
+    stop_alarm,
+)
 from services.analytics import build_risk_pie, build_threat_timeline
 from services.detection import load_model, process_frame
 from services.recording import VideoRecorder
@@ -109,6 +116,10 @@ def init_session_state():
     defaults = {
         "run_camera": False,
         "alarm_enabled": True,
+        "alarm_muted": False,
+        "alarm_volume": 80,
+        "browser_audio_unlocked": False,
+        "pending_alarm_play": False,
         "alert_count": 0,
         "suspicious_events": deque(maxlen=100),
         "threat_history": deque(maxlen=100),
@@ -279,37 +290,24 @@ def _render_threat_gauge(threat_score: int):
     )
 
 
-def _inject_alarm_beep():
-    """Inject a browser-compatible AudioContext beep (requires prior user gesture)."""
-    st.markdown(
-        """
-        <script>
-        (function() {
-            try {
-                var AudioCtx = window.AudioContext || window.webkitAudioContext;
-                if (!AudioCtx) return;
-                var ctx = new AudioCtx();
-                function beep(freq, start, duration) {
-                    var osc = ctx.createOscillator();
-                    var gain = ctx.createGain();
-                    osc.connect(gain);
-                    gain.connect(ctx.destination);
-                    osc.frequency.value = freq;
-                    osc.type = 'square';
-                    gain.gain.setValueAtTime(0.25, ctx.currentTime + start);
-                    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + start + duration);
-                    osc.start(ctx.currentTime + start);
-                    osc.stop(ctx.currentTime + start + duration);
-                }
-                beep(880, 0,    0.2);
-                beep(660, 0.25, 0.2);
-                beep(880, 0.5,  0.2);
-            } catch(e) {}
-        })();
-        </script>
-        """,
-        unsafe_allow_html=True,
-    )
+def _play_browser_alarm(autoplay: bool = True):
+    """Render browser-side HTML5 WAV playback using assets/alarm.wav (respects mute/volume)."""
+    try:
+        ensure_alarm_sound()
+    except FileNotFoundError as exc:
+        st.error(f"❌ Alarm audio file unavailable: {exc}")
+        return
+
+    if st.session_state.alarm_muted or st.session_state.alarm_volume <= 0:
+        st.info("🔇 Alarm audio is muted or volume is set to 0%.")
+        return
+
+    try:
+        wav_bytes = load_alarm_audio_bytes(st.session_state.alarm_volume / 100.0)
+        st.audio(wav_bytes, format="audio/wav", autoplay=autoplay)
+    except Exception as exc:
+        logger.exception("Failed rendering browser alarm audio: %s", exc)
+        st.error(f"❌ Alarm audio playback failed: {exc}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -341,7 +339,16 @@ def _render_webrtc_live_metrics(shared: "SharedState"):
                 f"🚨 **HEURISTIC THRESHOLD EXCEEDED!** Total alerts this session: {snap['alert_count']}"
             )
             if st.session_state.alarm_enabled:
-                _inject_alarm_beep()
+                if st.session_state.alarm_muted or st.session_state.alarm_volume <= 0:
+                    st.info("🔇 Alert triggered, but alarm audio is muted.")
+                elif st.session_state.browser_audio_unlocked:
+                    _play_browser_alarm(autoplay=True)
+                else:
+                    st.warning(
+                        "⚠️ Alert triggered, but browser autoplay requires clicking "
+                        "**Enable Audio** or **Test Alarm** first."
+                    )
+                    _play_browser_alarm(autoplay=False)
             shared.clear_new_alert()
         elif snap["alert_count"] > 0:
             st.warning(f"⚠️ {snap['alert_count']} alert(s) logged this session")
@@ -418,11 +425,15 @@ def render_webrtc_camera(model, ice_status: Optional["WebRtcIceStatus"] = None):
         if st.button("🔄 Refresh Analytics", use_container_width=True, key="webrtc_refresh"):
             st.rerun()
     with col_a:
-        st.session_state.alarm_enabled = st.checkbox(
-            "🔔 Enable alarm sound",
-            value=st.session_state.alarm_enabled,
-            key="webrtc_alarm_chk",
-        )
+        if st.button("🔔 Test Alarm", use_container_width=True, key="webrtc_test_alarm"):
+            st.session_state.browser_audio_unlocked = True
+            st.session_state.pending_alarm_play = True
+        if st.session_state.alarm_muted or st.session_state.alarm_volume <= 0:
+            st.caption("🔇 Alarm muted (adjust in sidebar)")
+        elif not st.session_state.browser_audio_unlocked:
+            st.caption("⚠️ Click **Test Alarm** or **Enable Audio** in sidebar to unlock browser audio.")
+        else:
+            st.caption(f"🔊 Browser audio ready (Volume: {st.session_state.alarm_volume}%)")
 
     frontend_rtc = ice_status.frontend_rtc_configuration if ice_status else None
     server_rtc = ice_status.server_rtc_configuration if ice_status else None
@@ -762,12 +773,45 @@ def main():
         st.title("⚙️ Controls")
         mode = st.radio("Select mode", ["Live Camera", "Upload Video"], key="mode_radio")
         st.markdown("---")
-        if not DEPLOYMENT_MODE:
-            st.session_state.alarm_enabled = st.checkbox(
-                "🔔 Enable alarm",
-                value=st.session_state.alarm_enabled,
-                key="alarm_sidebar",
-            )
+        st.subheader("🔊 Alert Audio")
+        st.session_state.alarm_enabled = st.checkbox(
+            "🔔 Enable alarm alerts",
+            value=st.session_state.alarm_enabled,
+            key="alarm_enabled_sidebar",
+        )
+        st.session_state.alarm_muted = st.checkbox(
+            "🔇 Mute alarm audio",
+            value=st.session_state.alarm_muted,
+            key="alarm_muted_sidebar",
+        )
+        st.session_state.alarm_volume = st.slider(
+            "🎚️ Alarm volume (%)",
+            min_value=0,
+            max_value=100,
+            value=st.session_state.alarm_volume,
+            step=5,
+            key="alarm_volume_sidebar",
+        )
+        aud_c1, aud_c2 = st.columns(2)
+        with aud_c1:
+            if st.button("🔊 Enable Audio", use_container_width=True, key="enable_audio_btn"):
+                st.session_state.browser_audio_unlocked = True
+                st.session_state.pending_alarm_play = True
+        with aud_c2:
+            if st.button("🔔 Test Alarm", use_container_width=True, key="test_alarm_btn"):
+                st.session_state.browser_audio_unlocked = True
+                st.session_state.pending_alarm_play = True
+
+        if not st.session_state.alarm_enabled:
+            st.caption("⏸️ Alarm alerts disabled")
+        elif st.session_state.alarm_muted or st.session_state.alarm_volume <= 0:
+            st.caption("🔇 Audio muted")
+        elif not st.session_state.browser_audio_unlocked:
+            st.caption("⚠️ Click Enable Audio or Test Alarm to allow browser playback.")
+        else:
+            st.caption(f"🔊 Browser audio unlocked ({st.session_state.alarm_volume}%)")
+
+        st.markdown("---")
         mode_label = "ON ☁️ (WebRTC camera)" if DEPLOYMENT_MODE else "OFF 🖥️ (local webcam)"
         st.markdown(f"**Deployment mode:** {mode_label}")
         if ice_status is not None:
@@ -776,6 +820,10 @@ def main():
         st.markdown("---")
         st.caption(f"Snapshots: {SNAPSHOT_OUTPUT_DIR}")
         st.caption(f"Reports: {REPORT_OUTPUT_DIR}")
+
+    if st.session_state.pending_alarm_play:
+        st.session_state.pending_alarm_play = False
+        _play_browser_alarm(autoplay=True)
 
     if mode == "Live Camera":
         render_live_camera(model, ice_status)

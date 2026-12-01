@@ -74,7 +74,7 @@ def render_event_cards(summary: dict):
                     <strong>{label.upper()}</strong><br>
                     Count: {data['count']}<br>
                     Max Heuristic Threat: {data['max_threat']}%<br>
-                    Heuristic Risk: {'HIGH' if data['risk'] == 'HIGH' else 'LOW'}
+                    Heuristic Risk: {data['risk']}
                 </div>
                 """,
                 unsafe_allow_html=True,

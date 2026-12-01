@@ -1,7 +1,10 @@
+import array
+import io
 import logging
 import os
 import threading
 import time
+import wave
 from pathlib import Path
 
 # winsound is Windows-only — safe to import conditionally
@@ -161,6 +164,32 @@ def ensure_alarm_sound() -> Path:
     if ALARM_SOUND_FILE.exists() and ALARM_SOUND_FILE.stat().st_size > 0:
         return ALARM_SOUND_FILE
     raise FileNotFoundError(f"Alarm sound missing or empty: {ALARM_SOUND_FILE}")
+
+
+def load_alarm_audio_bytes(volume: float = 1.0) -> bytes:
+    """Load assets/alarm.wav as valid WAV bytes scaled by volume (0.0 to 1.0)."""
+    sound_path = ensure_alarm_sound()
+    clamped = max(0.0, min(1.0, float(volume)))
+    raw_bytes = sound_path.read_bytes()
+    if clamped >= 0.999:
+        return raw_bytes
+
+    with wave.open(io.BytesIO(raw_bytes), "rb") as wf_in:
+        params = wf_in.getparams()
+        frames = wf_in.readframes(wf_in.getnframes())
+
+    if params.sampwidth != 2:
+        return raw_bytes
+
+    samples = array.array("h")
+    samples.frombytes(frames)
+    scaled = array.array("h", (max(-32768, min(32767, int(s * clamped))) for s in samples))
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf_out:
+        wf_out.setparams(params)
+        wf_out.writeframes(scaled.tobytes())
+    return buf.getvalue()
 
 
 def capture_snapshot(frame, output_dir, name_prefix="alert"):
