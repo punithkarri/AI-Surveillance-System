@@ -20,6 +20,7 @@ pinned: false
 [![OpenCV](https://img.shields.io/badge/OpenCV-4.x-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white)](https://opencv.org/)
 [![Hugging Face](https://img.shields.io/badge/🤗%20Hugging%20Face-Spaces-FFD21E?style=for-the-badge)](https://huggingface.co/spaces)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=for-the-badge)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/punithkarri/AI-Surveillance-System/ci.yml?style=for-the-badge&label=CI)](https://github.com/punithkarri/AI-Surveillance-System/actions)
 [![Stars](https://img.shields.io/github/stars/punithkarri/AI-Surveillance-System?style=for-the-badge&color=gold)](https://github.com/punithkarri/AI-Surveillance-System/stargazers)
 
 <br/>
@@ -97,7 +98,7 @@ Both modes share the same detection pipeline, analytics engine, alert management
 
 ### 🔔 Alerting & Reporting
 - **Automatic Snapshot Capture** — Auto-captures and stores annotated alert frames when threat threshold is breached
-- **Browser Alarm Beep** — Web Audio API-based audible alert fires on threat detection (no file required)
+- **Browser Alarm Audio** — Browser-side playback via `assets/alarm.wav` (with Web Audio fallback, explicit user activation, `Test Alarm` button, volume slider, and mute control)
 - **CSV & TXT Report Export** — One-click downloadable session reports with timestamped incident logs
 - **Alert Screenshot Gallery** — Scrollable grid of all captured threat snapshots with bounding boxes
 
@@ -318,7 +319,7 @@ git push space main
 | Live Camera | ✅ WebRTC (browser) | ✅ OpenCV webcam |
 | Video Upload | ✅ Yes | ✅ Yes |
 | Video Recording | ❌ Disabled | ✅ AVI output |
-| Alarm Sound | ✅ Web Audio API | ✅ pygame |
+| Alarm Sound | ✅ Browser WAV + Web Audio | ✅ Browser WAV + Web Audio |
 | YOLO Detection | ✅ CPU inference | ✅ CPU/GPU |
 | Analytics & Reports | ✅ Full | ✅ Full |
 
@@ -356,11 +357,15 @@ AI-Surveillance-System/
 │
 ├── services/
 │   ├── detection.py                # 🎯 YOLOv8 model loading & frame inference
-│   ├── alerts.py                   # 🔔 Alert engine, snapshot capture, alarm
+│   ├── alerts.py                   # 🔔 Alert engine, snapshot capture, browser alarm audio
 │   ├── analytics.py                # 📊 Plotly chart builders (timeline, pie)
 │   ├── reporting.py                # 📥 CSV & TXT report generation
 │   ├── recording.py                # 🎥 Video recorder (local mode)
+│   ├── webrtc_config.py            # 🌐 Dynamic STUN/Metered TURN ICE configuration
 │   └── webrtc_processor.py         # 🌐 WebRTC video processor & SharedState
+│
+├── tests/
+│   └── test_core.py                # 🧪 Unit tests for alerts, risk classification & reporting
 │
 ├── utils/
 │   ├── ui.py                       # 🎨 Custom CSS, metric cards, event cards
